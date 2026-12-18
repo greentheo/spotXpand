@@ -1,6 +1,6 @@
 #!/bin/bash
 # Prints the image version MyApp's CI needs: the dependency pins in the app's Makefile on origin/main,
-# e.g. UNFOLD_REF=8fc66c94,PRIVLIB_REF=c1793e8e. Usage: version.sh APP_CHECKOUT [REF]
+# e.g. PRIVLIB_REF=c1793e8e,UNFOLD_REF=8fc66c94. Usage: version.sh APP_CHECKOUT [REF]
 set -euo pipefail
 app=${1:?usage: version.sh APP_CHECKOUT [REF]}
 ref=${2:-origin/main}
