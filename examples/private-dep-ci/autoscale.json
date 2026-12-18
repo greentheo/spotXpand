@@ -1,0 +1,31 @@
+{
+ "enabled": false,
+ "repo": "OWNER/REPO",
+ "profile": "myapp-train",
+ "region": "us-west-2",
+ "tz": "America/Denver",
+ "deadline": "08:00",
+ "night_start": "17:45",
+ "night_usd": 8.0,
+ "day_usd": 0.0,
+ "max_alive": 2,
+ "tag": "project=myapp-ci",
+ "runner_type": "c7a.8xlarge",
+ "families": ["c7a", "c7i"],
+ "runner_max_hours": 3.25,
+ "runner_max_usd": 4.0,
+ "runner_labels": "pr,spot",
+ "pr_label": "pr",
+ "idle_min": 20,
+ "boot_min": 3,
+ "classes": {
+  "spot": {"match": ["spot-*"]},
+  "server": {"match": ["server*"]},
+  "workstation": {"match": ["workstation*"], "hours": ["06:00", "17:45"], "offline_after": "20:45"}
+ },
+ "history_runs": 20,
+ "history_jobs": 10,
+ "default_job_min": 45,
+ "image_version_cmd": "bash examples/private-dep-ci/version.sh ~/githubrepo/myapp",
+ "image_version_cwd": "~/githubrepo/spotxpand"
+}

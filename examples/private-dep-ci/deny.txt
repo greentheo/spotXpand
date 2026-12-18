@@ -1,0 +1,8 @@
+# MyApp's extra upload rules: copy to ~/.spotxpand/deny.txt
+# a directory name anywhere in the path
+.myapp/
+designs/
+# a file name
+shop.yaml
+# a sub-path: the eval set built from real designs
+research/slm/eval/local

@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "spotxpand"
+version = "0.1.0"
+description = "Capped AWS spot instances: one-off GPU runs, and ephemeral GitHub Actions runners when your own fall behind"
+readme = "README.md"
+license = {file = "LICENSE"}
+requires-python = ">=3.9"
+dependencies = ["boto3>=1.26"]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[project.scripts]
+spotxpand = "spotxpand.cli:main"
+
+[tool.setuptools]
+packages = ["spotxpand"]
