@@ -63,6 +63,12 @@ DEFAULTS = {
     "image_version": None,            # if set, a runner refuses an image baked as any other version
     "image_version_cmd": None,        # or: a shell command that prints it (run in image_version_cwd)
     "image_version_cwd": None,
+    "main_branch": "main",            # its waiting push job: logged (main-ahead), and due after main_wait_min
+    "main_wait_min": None,            # a push job to main_branch waiting this long, with nothing of ours that has its
+                                      # labels free within 10 min, gets one spot runner (None: never)
+    "main_runner_max_usd": 1.5,       # that runner's cap (a PR runner's is runner_max_usd)
+    "full_job_min": None,             # a non-PR job running past 2 x its class's PR median: a whole-suite run, this
+                                      # long (None: the median of such jobs in the branch's push history)
 }
 
 
@@ -179,6 +185,63 @@ def read_history(get, repo: str, classes: dict, n_runs: int, n_jobs: int,
     return hist
 
 
+def read_other_work(get, repo: str, branch: str) -> tuple[dict[str, Job], list[tuple[dt.datetime, list[str]]]]:
+    """Work on the runners that isn't a PR job: ({runner name: its in-progress job} from runs of any other event,
+    [(when it was queued, its labels) for each waiting job of the newest queued push run to `branch`]). Pushes
+    collapse to the newest run, so at most one run waits. A run held by its concurrency group has no jobs yet."""
+    busy: dict[str, Job] = {}
+    for run in get(f"repos/{repo}/actions/runs?status=in_progress&per_page=100")["workflow_runs"]:
+        if run.get("event") == "pull_request":
+            continue
+        for j in get(f"repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100")["jobs"]:
+            if j["status"] == "in_progress" and j.get("runner_name"):
+                busy[j["runner_name"]] = Job(j["id"], _ts(j["created_at"]), _ts(j.get("started_at")), j["runner_name"])
+    waiting = []
+    for status in ("queued", "pending", "waiting"):
+        waiting += get(f"repos/{repo}/actions/runs?event=push&branch={branch}&status={status}&per_page=20")[
+            "workflow_runs"]
+    ahead = []
+    if waiting:
+        newest = max(waiting, key=lambda r: r.get("created_at") or "")
+        for j in get(f"repos/{repo}/actions/runs/{newest['id']}/jobs?per_page=100")["jobs"]:
+            if j["status"] in ("queued", "waiting", "pending", "requested"):
+                ahead.append((_ts(j["created_at"]), list(j.get("labels") or [])))
+    return busy, ahead
+
+
+def read_push_history(get, repo: str, branch: str, classes: dict, n_runs: int) -> dict[str, list[float]]:
+    """Minutes of the finished (success or failure) jobs of the newest push runs to `branch`, per runner class."""
+    hist: dict[str, list[float]] = {}
+    for run in get(f"repos/{repo}/actions/runs?event=push&branch={branch}&status=completed&per_page={n_runs}")[
+            "workflow_runs"]:
+        for j in get(f"repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100")["jobs"]:
+            s, c = _ts(j.get("started_at")), _ts(j.get("completed_at"))
+            if j.get("conclusion") in ("success", "failure") and s and c and j.get("runner_name"):
+                hist.setdefault(classify(j["runner_name"], classes), []).append((c - s).total_seconds() / 60)
+    return hist
+
+
+def other_minutes(push_hist: dict[str, list[float]], med: dict, full_job_min: float | None) -> dict:
+    """{class: (a non-PR job's typical minutes there, a whole-suite one's)}. Typical: the median of the class's push
+    jobs (else its PR median). Whole suite: `full_job_min`, else the median of its push jobs longer than 2 x its PR
+    median, else None."""
+    out = {}
+    for cls, m in med.items():
+        h = push_hist.get(cls) or []
+        long = [x for x in h if x > 2 * m]
+        out[cls] = (statistics.median(h) if h else m,
+                    full_job_min or (statistics.median(long) if long else None))
+    return out
+
+
+def other_free(job: Job, now: dt.datetime, pr_min: float, typical: float, full: float | None) -> dt.datetime:
+    """When a runner busy with a non-PR job is free: at least as long again as it has run, and no sooner than its
+    start plus the typical minutes (a whole suite's once it has run past 2 x the class's PR median)."""
+    ran = now - job.started
+    expect = full if full and ran > dt.timedelta(minutes=2 * pr_min) else typical
+    return max(now + dt.timedelta(minutes=1), job.started + dt.timedelta(minutes=expect), now + ran)
+
+
 def medians(hist: dict[str, list[float]], default_min: float, classes=("spot",)) -> dict[str, float]:
     """Per-class median minutes; a class with no history (spot, at first) takes the median of all of them."""
     every = [m for lst in hist.values() for m in lst]
@@ -273,6 +336,10 @@ class Picture:
     runners: list[Runner]
     med: dict
     spot_live: list[dict]              # live tagged runner instances (not bake builders), from EC2
+    runners_cached: bool = False       # the runners API failed: `runners` is the last list seen
+    other_busy: dict = field(default_factory=dict)    # runner name -> its in-progress non-PR job
+    ahead: list = field(default_factory=list)         # (queued at, labels) of each waiting push job to main
+    other_min: dict = field(default_factory=dict)     # class -> (typical, whole-suite) minutes of a non-PR job
     slots: list[Slot] = field(default_factory=list)
     jobs: list[dt.datetime] = field(default_factory=list)
 
@@ -289,15 +356,19 @@ def build(p: Picture, cfg: dict) -> Picture:
         if r.cls == "spot":
             continue                                   # spot capacity comes from EC2 below
         spec = class_spec(cfg, r.cls)
-        if spec.get("hours"):
-            pass                                       # by schedule: window_start keeps it to its hours
+        if p.runners_cached and spec.get("hours"):
+            pass                                       # API down: by schedule, window_start keeps it to its hours
         elif not (r.online and pr in r.labels):
-            continue
+            continue                                   # a PR slot only while GitHub shows it online with pr now
         dur = dt.timedelta(minutes=p.med[r.cls])
         free = now
         if r.busy:
             j = by_runner.get(r.name)
-            free = max(now + dt.timedelta(minutes=1), (j.started + dur) if j and j.started else now + dur)
+            o = p.other_busy.get(r.name)
+            if not j and o and o.started:              # a main push or other non-PR job: not a PR median
+                free = other_free(o, now, p.med[r.cls], *p.other_min.get(r.cls, (p.med[r.cls], None)))
+            else:
+                free = max(now + dt.timedelta(minutes=1), (j.started + dur) if j and j.started else now + dur)
             off = spec.get("offline_after") if spec.get("hours") else None
             if off and j and free > at(free.astimezone(tz).date(), off, tz):
                 curfew = at(free.astimezone(tz).date(), off, tz)
@@ -381,6 +452,34 @@ class Decision:
     finish_after: dt.datetime | None = None
 
 
+def main_due(p: Picture, cfg: dict) -> str | None:
+    """Why one spot runner should go to a waiting main push job, or None. GitHub doesn't hand a free runner the
+    oldest job (a 6-min push to main once waited 6 h behind PR jobs on the build box), so the PR deadline alone
+    lets it starve. Due once it has waited main_wait_min, a spot runner carries its labels, no runner of ours with them
+    is free within 10 min, and no spot runner is up to take it."""
+    if not cfg.get("main_wait_min"):
+        return None
+    now = p.now
+    spot_has = {"self-hosted", "Linux", "X64", *cfg["runner_labels"].split(",")}
+    soon = now + dt.timedelta(minutes=10)
+    free_at = {s.name: s.free for s in p.slots}
+    for queued, need in p.ahead:
+        waited = now - queued
+        if waited < dt.timedelta(minutes=cfg["main_wait_min"]) or not set(need) <= spot_has:
+            continue
+        if any(s.cls == "spot" for s in p.slots):
+            return None                                # a spot runner is up and free: it can take it
+        for r in p.runners:
+            if r.cls == "spot" or not r.online or not set(need) <= set(r.labels):
+                continue
+            f = free_at.get(r.name, None if r.busy else now)
+            if f is not None and f <= soon:
+                return None                            # ours with its labels, free soon: GitHub can hand it over
+        return f"main push waited {waited.total_seconds() / 60:.0f} min, nothing with its labels free by " \
+               f"{soon.astimezone(now.tzinfo):%H:%M}: 1 for it"
+    return None
+
+
 def decide(p: Picture, cfg: dict, *, usd_left: float, per_runner_usd: float) -> Decision:
     deadline = next_deadline(p.now, cfg["deadline"])
     if not p.jobs:
@@ -454,12 +553,15 @@ def backstop(ec2, insts, runners, state: dict, now, cfg, act: bool, gh_runner=su
     return gone
 
 
-def took_a_job(insts, runners, running, prev: set) -> set:
+def took_a_job(insts, runners, running, prev: set, rows: list[dict] = ()) -> set:
     """Live spot runners seen with a job: busy in the runner list, or named on an in-progress job; plus those seen
-    so before that are still alive."""
+    so before that are still alive or not yet ended in the ledger. An ephemeral runner halts right after its job and
+    the ledger records its end a tick later: it must still count as having taken a job then."""
     alive = {i["InstanceId"] for i in insts}
     busy = {r.name for r in runners if r.busy} | {j.runner for j in running if j.runner}
-    return {iid for iid in alive if f"spot-{iid}" in busy} | (prev & alive)
+    launched = {r["instance"] for r in rows if r.get("event") == "launch"}
+    ended = {r["instance"] for r in rows if r.get("event") == "end"}
+    return {iid for iid in alive if f"spot-{iid}" in busy} | (prev & (alive | (launched - ended)))
 
 
 def tick(cfg: dict, *, ec2, get, launch, now: dt.datetime, dry_run: bool = False, ledger_path=None,
@@ -481,15 +583,27 @@ def tick(cfg: dict, *, ec2, get, launch, now: dt.datetime, dry_run: bool = False
                  if r.get("kind") == "ci-runner"]
         rows = ledger.read(ledger_path)
         queued, running = read_queue(get, cfg["repo"], cfg["pr_label"])
-        runners = read_runners(get, cfg["repo"], cfg["classes"])
+        try:
+            runners, cached = read_runners(get, cfg["repo"], cfg["classes"]), False
+        except Exception:
+            runners = [Runner(n, classify(n, cfg["classes"]), on, busy, labels)
+                       for n, on, busy, labels in prev.get("runners") or []]
+            if not runners:
+                raise
+            cached = True                              # last list seen; classes with hours by their hours
+        state["runners"] = [[r.name, r.online, r.busy, r.labels] for r in runners]
         ran: set = set()
         med = medians(read_history(get, cfg["repo"], cfg["classes"], cfg["history_runs"], cfg["history_jobs"], ran),
                       cfg["default_job_min"], cfg["classes"])
+        other_busy, ahead = read_other_work(get, cfg["repo"], cfg["main_branch"])
+        other_min = other_minutes(read_push_history(get, cfg["repo"], cfg["main_branch"], cfg["classes"],
+                                                    cfg["history_runs"]), med, cfg["full_job_min"])
         insts = live_runner_instances(ec2, rows, parse_tag(cfg["tag"]))
         prev_took = set(prev.get("took_job", []))
         no_job = [iid for iid in ended if iid not in prev_took and f"spot-{iid}" not in ran]
-        state["took_job"] = sorted(took_a_job(insts, runners, running, prev_took))
-        p = build(Picture(now, queued, running, runners, med, insts), cfg)
+        state["took_job"] = sorted(took_a_job(insts, [] if cached else runners, running, prev_took, rows))
+        p = build(Picture(now, queued, running, runners, med, insts, runners_cached=cached, other_busy=other_busy,
+                          ahead=ahead, other_min=other_min), cfg)
 
         start, which = spend_window(now, cfg)
         cap = cfg["night_usd"] if which == "night" else cfg["day_usd"]
@@ -502,14 +616,22 @@ def tick(cfg: dict, *, ec2, get, launch, now: dt.datetime, dry_run: bool = False
         if per_runner > cfg["runner_max_usd"]:
             per_runner = cfg["runner_max_usd"]
         d = decide(p, cfg, usd_left=left, per_runner_usd=per_runner)
+        main_box = False
+        if not d.launch and len(insts) < cfg["max_alive"]:
+            why = main_due(p, cfg)
+            if why and price * 1.02 * 0.5 <= min(left, cfg["main_runner_max_usd"]):    # room for half an hour
+                d, main_box = Decision(1, why, d.finish, d.deadline, d.finish_after), True
+            elif why:
+                d = Decision(0, f"{why}, but ${left:.2f} left", d.finish, d.deadline, d.finish_after)
         if d.launch and no_job:
             d = Decision(0, f"late, skip a tick: {','.join(no_job)} ended without a job", d.finish, d.deadline)
-        caps = runner_caps(d.launch, left, price, cfg) if d.launch else None
+        caps = (runner_caps(d.launch, left, price, {**cfg, "runner_max_usd": cfg["main_runner_max_usd"]} if main_box
+                            else cfg) if d.launch else None)
 
         launched: list[str] = []
         if d.launch and act:
             launched = launch(d.launch, max_usd=caps[0], max_hours=caps[1])
-        gone = backstop(ec2, insts, runners, state, now, cfg, act, gh_runner)
+        gone = [] if cached else backstop(ec2, insts, runners, state, now, cfg, act, gh_runner)  # not on stale data
         verb = ("launched " + ",".join(launched)) if launched else (
             f"would launch {d.launch}" if d.launch else "launch none")
         if d.launch:
@@ -521,14 +643,20 @@ def tick(cfg: dict, *, ec2, get, launch, now: dt.datetime, dry_run: bool = False
                 f"finish={_hhmm(d.finish, tz) if p.jobs else '-'} deadline={_hhmm(d.deadline, tz)} "
                 f"decision={verb}: {d.reason} ${usd:.2f}" + (f"+{held:.2f} held" if held else "") + f"/{cap:g} {which}"
                 + (f" idle-terminated={','.join(gone)}" if gone else "")
-                + (f" ended-without-job={','.join(no_job)}" if no_job else ""))
+                + (f" ended-without-job={','.join(no_job)}" if no_job else "")
+                + (" runners=cached" if cached else "")
+                + (f" main-ahead={len(ahead)}" if ahead else "")
+                + "".join(f" non-pr={n}@{o.started.astimezone(tz):%H:%M}" for n, o in sorted(other_busy.items())
+                          if o.started and any(s.name == n for s in p.slots)))
         state.update({
             "queued": len(p.jobs), "running": len(running), "medians_min": {k: round(v, 1) for k, v in med.items()},
             "slots": [{"cls": s.cls, "name": s.name, "free": s.free.isoformat(), "one_shot": s.one_shot}
                       for s in p.slots],
             "spot_alive": [i["InstanceId"] for i in insts], "predicted_finish": d.finish,
             "finish_with_launch": d.finish_after, "deadline": d.deadline, "decision": verb, "reason": d.reason,
-            "launched": launched, "idle_terminated": gone, "ended_without_job": no_job, "usd_window": which, "usd_spent": round(usd, 2), "usd_held": round(held, 2), "usd_left": round(left, 2),
+            "launched": launched, "idle_terminated": gone, "runners_cached": cached, "main_ahead": len(ahead), "main_box": main_box,
+            "non_pr_busy": {n: o.started.isoformat() for n, o in other_busy.items() if o.started},
+            "non_pr_min": {k: [round(a, 1), round(b, 1) if b else None] for k, (a, b) in other_min.items()}, "ended_without_job": no_job, "usd_window": which, "usd_spent": round(usd, 2), "usd_held": round(held, 2), "usd_left": round(left, 2),
             "runner_caps": {"max_usd": caps[0], "max_hours": caps[1]} if caps else None,
             "usd_cap": cap, "spot_price": price, "line": line})
     except Exception as e:      # one line, no launch; the next tick tries again

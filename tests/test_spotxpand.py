@@ -396,6 +396,198 @@ def test_full_run_relays(guarded, fake_ec2, tmp_path):
     assert ev.index(("relay", "gpu-box", "~/models/base-7b")) < [i for i, e in enumerate(ev) if e[0] == "start"][0]
 
 
+# ------------------------------------------------------------------ --secret-from
+
+
+def test_secret_spec():
+    from spotxpand.run import split_secret
+    assert split_secret("trainhost:~/.cache/huggingface/token=.cache/huggingface/token") == \
+        (("trainhost", "~/.cache/huggingface/token"), ".cache/huggingface/token")
+    assert split_secret("h:~/t=~/.hf/token")[1] == ".hf/token"
+    for bad in ("trainhost:~/t", "trainhost:~/t=work/token", "trainhost:~/t=/etc/token", "trainhost:~/t=a/../b",
+                "trainhost:~/t=", "trainhost=x"):
+        with pytest.raises(GuardError):
+            split_secret(bad)
+
+
+def test_bad_secret_spec_launches_nothing(guarded, fake_ec2, tmp_path):
+    a = args(tmp_path, secret_from=["trainhost:~/t=work/t"])
+    with pytest.raises(GuardError):
+        run(guarded(False), a, ip_fetch=IP)
+    assert "run_instances" not in fake_ec2.names()
+
+
+def test_full_run_pipes_the_secret_after_uploads_before_the_command(guarded, fake_ec2, tmp_path, capsys):
+    clk = Clock()
+    a = args(tmp_path, secret_from=["trainhost:~/.cache/huggingface/token=.cache/huggingface/token"])
+    run(guarded(False), a, ip_fetch=IP, remote_factory=FakeRemote, sleep=clk.sleep, clock=clk)
+    ev = FakeRemote.instances[-1].events
+    sec = ("secret", "trainhost", "~/.cache/huggingface/token", ".cache/huggingface/token")
+    assert sec in ev and ev.index(sec) < [i for i, e in enumerate(ev) if e[0] == "start"][0]
+    assert "piped, not shown" in capsys.readouterr().err
+
+
+def test_put_secret_from_pipes_between_processes_mode_600(tmp_path, monkeypatch):
+    """ssh swapped for bash: the source runs in src/, the box in box/. The secret's bytes reach the box file and
+    appear in no argv."""
+    import subprocess
+    from spotxpand import remote as rm
+    secret = "hf_" + "x" * 30
+    (tmp_path / "src" / ".hf").mkdir(parents=True)
+    (tmp_path / "src" / ".hf" / "token").write_text(secret)
+    (tmp_path / "box").mkdir()
+    argvs = []
+    real_popen = subprocess.Popen
+
+    def local(argv, where):
+        argvs.append(argv)
+        return ["bash", "-c", argv[-1]], {"cwd": tmp_path / where, "env": {"HOME": str(tmp_path / where),
+                                                                         "PATH": "/usr/bin:/bin"}}
+    monkeypatch.setattr(rm.subprocess, "Popen", lambda argv, **kw: real_popen(*[local(argv, "src")[0]],
+                                                                              **{**kw, **local(argv, "src")[1]}))
+    def box_run(argv, timeout=None, **kw):                     # subprocess.run itself calls Popen: use the real one
+        cmd, extra = local(argv, "box")
+        p = real_popen(cmd, **{**kw, **extra})
+        return subprocess.CompletedProcess(cmd, p.wait(timeout))
+    monkeypatch.setattr(rm.subprocess, "run", box_run)
+    r = rm.Remote("1.2.3.4", tmp_path / "k", tmp_path / "kh")
+    r.put_secret_from("trainhost", "~/.hf/token", ".cache/huggingface/token")
+    dest = tmp_path / "box" / ".cache" / "huggingface" / "token"
+    assert dest.read_text() == secret and (dest.stat().st_mode & 0o777) == 0o600
+    assert not any(secret in " ".join(map(str, a)) for a in argvs)
+    with pytest.raises(RuntimeError, match="secret trainhost:~/.hf/missing") as e:
+        r.put_secret_from("trainhost", "~/.hf/missing", ".cache/huggingface/token2")
+    assert secret not in str(e.value)
+
+
+# ------------------------------------------------------------------ in-run sync, --until, resume
+
+
+def test_hours_until_leaves_the_box_gone_by_then():
+    import datetime as dt
+    from zoneinfo import ZoneInfo
+    from spotxpand.run import hours_until
+    tz = ZoneInfo("America/Denver")
+    assert hours_until("08:00", dt.datetime(2026, 12, 19, 20, 0, tzinfo=tz)) == 11.96
+    assert hours_until("08:00", dt.datetime(2026, 12, 20, 7, 30, tzinfo=tz)) == 0.46
+    assert hours_until("08:00", dt.datetime(2026, 12, 20, 8, 30, tzinfo=tz)) == 23.46     # tomorrow's
+
+
+def test_sync_runs_every_n_min_while_it_runs_and_once_at_the_end(guarded, fake_ec2, tmp_path):
+    clk = Clock()
+    a = args(tmp_path, max_hours=1.0, sync_dir="out/ckpt", sync_to="trainhost:~/runs/ckpts", sync_every_min=10)
+    res = {}
+    run(guarded(False), a, ip_fetch=IP, remote_factory=lambda *x, **k: FakeRemote(*x, never_exit=True, **k),
+        sleep=clk.sleep, clock=clk, result=res)
+    ev = FakeRemote.instances[-1].events
+    syncs = [e for e in ev if e[0] == "sync"]
+    assert syncs[0][1:4] == ("out/ckpt", "trainhost", "~/runs/ckpts")
+    assert len(syncs) == 6                                  # ~10, 20, 30, 40, 50 min, then the last one after
+    assert ev.index("stop") < ev.index(syncs[-1])
+    assert res["status"] == "time-cap" and res["synced"] == [f"checkpoint-{k}" for k in range(1, 7)]
+
+
+def test_sync_needs_both_halves_and_a_work_dir(guarded, fake_ec2, tmp_path):
+    for kw in ({"sync_dir": "ckpt"}, {"sync_to": "trainhost:~/x"}, {"sync_dir": "../x", "sync_to": "trainhost:~/x"},
+               {"sync_dir": "~/x", "sync_to": "trainhost:~/x"}):
+        with pytest.raises(GuardError):
+            run(guarded(False), args(tmp_path, **kw), ip_fetch=IP)
+    assert "run_instances" not in fake_ec2.names()
+
+
+def _resume_fake(statuses, synced=("checkpoint-50",)):
+    calls = []
+
+    def fake(ec2, a, result, **kw):
+        st = statuses[len(calls)]
+        calls.append(a)
+        result.update(status=st, instance=f"i-{len(calls)}", spot=1.1119, est_usd=4.0,
+                      synced=list(synced) if st == "instance-lost" else [])
+        return 0 if st == "done" else 1
+    return fake, calls
+
+
+def test_a_lost_box_relaunches_once_with_the_checkpoints_and_what_is_left(tmp_path):
+    from spotxpand.run import run_with_resume
+    fake, calls = _resume_fake(["instance-lost", "done"])
+    a = args(tmp_path, max_hours=12.0, max_usd=15.0, sync_dir="out", sync_to="trainhost:~/runs/ckpts")
+    assert run_with_resume(None, a, relaunches=1, resume_command="bash resume.sh", run_fn=fake) == 0
+    first, second = calls
+    assert first.command == "python train.py" and second.command == "bash resume.sh"
+    assert second.up_from == ["trainhost:~/runs/ckpts"] and second.max_usd == 11.0
+    assert second.max_hours == int(11.0 / (1.1119 * 1.05 + 0.02) * 100) / 100 < 12
+
+
+def test_a_second_loss_stops_and_no_checkpoint_means_nothing_relayed(tmp_path):
+    from spotxpand.run import run_with_resume
+    fake, calls = _resume_fake(["instance-lost", "instance-lost", "done"], synced=())
+    a = args(tmp_path, max_hours=12.0, max_usd=15.0, sync_dir="out", sync_to="trainhost:~/runs/ckpts")
+    assert run_with_resume(None, a, relaunches=1, resume_command="bash resume.sh", run_fn=fake) == 1
+    assert len(calls) == 2 and calls[1].up_from == []           # nothing synced: resume starts fresh
+
+
+def test_too_little_money_left_does_not_relaunch(tmp_path):
+    from spotxpand.run import run_with_resume
+    fake, calls = _resume_fake(["instance-lost", "done"])
+    a = args(tmp_path, max_hours=12.0, max_usd=4.2, sync_dir="out", sync_to="trainhost:~/runs/ckpts")
+    run_with_resume(None, a, relaunches=1, resume_command="bash resume.sh", run_fn=fake)
+    assert len(calls) == 1                                     # $0.20 left: under a quarter hour
+
+
+def test_until_caps_the_first_launch(tmp_path):
+    import datetime as dt
+    from zoneinfo import ZoneInfo
+    from spotxpand.run import run_with_resume
+    fake, calls = _resume_fake(["done"])
+    now = lambda: dt.datetime(2026, 12, 19, 21, 0, tzinfo=ZoneInfo("America/Denver"))  # noqa: E731
+    run_with_resume(None, args(tmp_path, max_hours=12.0), relaunches=0, resume_command=None, until="08:00",
+                    now=now, run_fn=fake)
+    assert calls[0].max_hours == 10.96
+
+
+def test_relaunches_need_a_resume_command(capsys):
+    from spotxpand import cli
+    assert cli.main(["run", "--type", "g6e.2xlarge", "--max-hours", "1", "--max-usd", "2", "--relaunches", "1",
+                     "--", "true"]) != 0
+
+
+def test_sync_out_streams_finished_checkpoints_once(tmp_path, monkeypatch):
+    """ssh swapped for bash: the box is box/, the host host/."""
+    import subprocess
+    from spotxpand import remote as rm
+    ck = tmp_path / "box" / "work" / "out"
+    (ck / "checkpoint-10").mkdir(parents=True)
+    (ck / "checkpoint-10" / "trainer_state.json").write_text("{}")
+    (ck / "checkpoint-10" / "adapter.bin").write_text("w10")
+    (ck / "checkpoint-20").mkdir()                                 # still being written: no trainer_state.json
+    (tmp_path / "host").mkdir()
+    real_popen = subprocess.Popen
+
+    def where(argv):
+        return "host" if "trainhost" in argv else "box"
+
+    def popen(argv, **kw):
+        w = where(argv)
+        return real_popen(["bash", "-c", argv[-1]], **{**kw, "cwd": tmp_path / w,
+                                                        "env": {"HOME": str(tmp_path / w), "PATH": "/usr/bin:/bin"}})
+
+    def run_(argv, timeout=None, **kw):
+        p = popen(argv, **kw)
+        out, _ = p.communicate(timeout=timeout)
+        return subprocess.CompletedProcess(argv, p.returncode, out or b"")
+    monkeypatch.setattr(rm.subprocess, "Popen", popen)
+    monkeypatch.setattr(rm.subprocess, "run", run_)
+    r = rm.Remote("1.2.3.4", tmp_path / "k", tmp_path / "kh")
+    monkeypatch.setattr(r, "ssh", lambda cmd, timeout=None: run_(["ssh", "box", cmd], timeout=timeout,
+                                                               stdout=subprocess.PIPE))
+    sent = set()
+    assert r.sync_out("out", "trainhost", "~/ckpts", "trainer_state.json", sent) == ["checkpoint-10"]
+    assert (tmp_path / "host" / "ckpts" / "checkpoint-10" / "adapter.bin").read_text() == "w10"
+    assert r.sync_out("out", "trainhost", "~/ckpts", "trainer_state.json", sent) == []
+    (ck / "checkpoint-20" / "trainer_state.json").write_text("{}")
+    assert r.sync_out("out", "trainhost", "~/ckpts", "trainer_state.json", sent) == ["checkpoint-20"]
+
+
 # ------------------------------------------------------------------ the reference policy's gaps
 
 
@@ -520,3 +712,33 @@ def test_start_backgrounds_only_the_job(tmp_path):
     r.ssh = lambda cmd, **kw: seen.append(cmd)
     r.start("sleep 1")
     assert seen[0].rstrip().endswith("< /dev/null & }")   # not a backgrounded && list holding ssh open
+
+
+def test_wait_running_waits_out_a_new_instance_describe_does_not_know_yet():
+    from spotxpand.run import wait_running
+
+    class EC2:
+        calls = 0
+
+        def describe_instances(self, **kw):
+            EC2.calls += 1
+            if EC2.calls <= 2:
+                raise Exception("An error occurred (InvalidInstanceID.NotFound) when calling the DescribeInstances "
+                                "operation: The instance ID 'i-1' does not exist")
+            return {"Reservations": [{"Instances": [{"InstanceId": "i-1", "State": {"Name": "running"},
+                                                     "PublicIpAddress": "1.2.3.4", "Tags": []}]}]}
+
+    slept = []
+    assert wait_running(EC2(), "i-1", sleep=slept.append) == "1.2.3.4"
+    assert EC2.calls == 3 and slept == [10, 10]
+
+
+def test_wait_running_still_raises_other_describe_errors():
+    from spotxpand.run import wait_running
+
+    class EC2:
+        def describe_instances(self, **kw):
+            raise Exception("An error occurred (UnauthorizedOperation)")
+
+    with pytest.raises(Exception, match="UnauthorizedOperation"):
+        wait_running(EC2(), "i-1", sleep=lambda s: None)

@@ -28,9 +28,12 @@ def iso(t):
 class FakeGH:
     """gh api for the paths autoscale reads. history: {runner_name: [minutes, ...]}."""
 
-    def __init__(self, now, queued=0, running=(), runners=(), history=None, fork_queued=0, other_label=0):
+    def __init__(self, now, queued=0, running=(), runners=(), history=None, fork_queued=0, other_label=0,
+                 main_running=(), main_queued=0, main_history=None, main_queued_at=None):
+        """main_running: [(runner, started)] push jobs to main in progress; main_queued: push runs waiting;
+        main_history: {runner_name: [minutes]} finished push jobs."""
         self.now = now
-        self.runs = {"queued": [], "in_progress": [], "completed": []}
+        self.runs = {"queued": [], "in_progress": [], "completed": [], "pending": [], "waiting": []}
         self.jobs = {}
         rid = 100
         for k in range(queued + fork_queued + other_label):
@@ -53,6 +56,27 @@ class FakeGH:
                 self.jobs[rid] = [{"id": rid * 10, "status": "completed", "conclusion": "success",
                                    "started_at": iso(end - dt.timedelta(minutes=m)), "completed_at": iso(end),
                                    "runner_name": name, "labels": ["self-hosted", "pr"]}]
+        for r in (r for lst in self.runs.values() for r in lst):
+            r.setdefault("event", "pull_request")
+        for name, started in main_running:
+            rid += 1
+            self.runs["in_progress"].append({"id": rid, "event": "push", "head_branch": "main"})
+            self.jobs[rid] = [{"id": rid * 10, "status": "in_progress", "labels": ["self-hosted", "build-box"],
+                               "created_at": iso(started), "started_at": iso(started), "runner_name": name}]
+        for k in range(main_queued):
+            rid += 1
+            self.runs["queued"].append({"id": rid, "event": "push", "head_branch": "main",
+                                        "created_at": iso(now - dt.timedelta(minutes=5 - k))})
+            self.jobs[rid] = [{"id": rid * 10, "status": "queued", "labels": ["self-hosted", "build-box"],
+                               "created_at": iso(main_queued_at or now), "runner_name": None}]
+        for name, mins in (main_history or {}).items():
+            for m in mins:
+                rid += 1
+                self.runs["completed"].append({"id": rid, "event": "push", "head_branch": "main"})
+                end = now - dt.timedelta(hours=1)
+                self.jobs[rid] = [{"id": rid * 10, "status": "completed", "conclusion": "success",
+                                   "started_at": iso(end - dt.timedelta(minutes=m)), "completed_at": iso(end),
+                                   "runner_name": name, "labels": ["self-hosted", "build-box"]}]
         self.runners = [{"name": n, "status": st, "busy": b, "labels": [{"name": l} for l in labels]}
                         for n, st, b, labels in runners]
         self.calls = []
@@ -64,8 +88,10 @@ class FakeGH:
             return {"runners": self.runners}
         if base.endswith("/jobs"):
             return {"jobs": self.jobs[int(base.split("/")[-2])]}
-        status = path.split("status=")[1].split("&")[0]
-        return {"workflow_runs": self.runs[status]}
+        q = dict(kv.split("=", 1) for kv in path.split("?", 1)[1].split("&"))
+        return {"workflow_runs": [r for r in self.runs[q["status"]]
+                                  if r["event"] == q.get("event", r["event"])
+                                  and r.get("head_branch") == q.get("branch", r.get("head_branch"))]}
 
 
 BUILD_BOX = ("build-box", "online", False, ["self-hosted", "build-box", "pr"])
@@ -187,6 +213,54 @@ def test_busy_workstation_past_offline_requeues_its_job():
     assert p.jobs == [local(2026, 12, 17, 20, 45)]          # it dies at 20:45 and goes back in the queue
 
 
+def test_workstations_online_without_the_pr_label_are_not_slots():
+    """Out of hours a label script takes pr off the workstations; they stay online. Counting them by schedule
+    made a queue behind a busy build box look on time all night."""
+    c = lab()
+    now = local(2026, 12, 18, 22, 39)
+    off = ["self-hosted", "Linux", "X64", "gpu"]
+    gh = FakeGH(now, queued=3, runners=[("build-box", "online", True, ["self-hosted", "build-box", "pr"]),
+                                        ("workstation-1", "online", False, off),
+                                        ("workstation-2", "online", False, off),
+                                        ("build-box-2", "offline", False, ["self-hosted", "nightly"])])
+    q, r = au.read_queue(gh, REPO, "pr")
+    p = au.build(au.Picture(now, q, r, au.read_runners(gh, REPO, c["classes"]), au.medians({}, 45, c["classes"]), []), c)
+    assert [s.name for s in p.slots] == ["build-box"]
+    gh.runners[1]["labels"].append({"name": "pr"})                 # 06:00: the label is back
+    p = au.build(au.Picture(now, q, r, au.read_runners(gh, REPO, c["classes"]), au.medians({}, 45, c["classes"]), []), c)
+    assert [s.name for s in p.slots] == ["build-box", "workstation-1"]
+
+
+def test_a_runners_read_failure_falls_back_to_the_last_list_by_schedule(tmp_path):
+    c = lab()
+    day = local(2026, 12, 18, 14, 0)
+    ws = ("workstation-1", "online", False, ["self-hosted", "pr"])
+    st = run_tick(tmp_path, c, late_gh(day, queued=0, extra_runners=[ws]), ec2_ci(), day, [])
+    assert st["runners"][1] == ["workstation-1", True, False, ["self-hosted", "pr"]] and not st["runners_cached"]
+    night = local(2026, 12, 18, 23, 0)
+    gh = late_gh(night, queued=1)
+    real = gh.__call__
+
+    def down(path):
+        if path.split("?")[0].endswith("/actions/runners"):
+            raise RuntimeError("gh: HTTP 502")
+        return real(path)
+    inst = ci_inst("i-idle", (night - dt.timedelta(hours=1)).astimezone(dt.timezone.utc))
+    st = run_tick(tmp_path, c, down, ec2_ci([inst]), night, [])
+    assert st.get("error") is None and st["runners_cached"] and "runners=cached" in st["line"]
+    assert [s["name"] for s in st["slots"]][:2] == ["build-box", "workstation-1"]   # the workstation by its hours
+    assert st["idle_terminated"] == [] and "i-idle" not in st["idle_since"]           # no backstop on stale data
+
+
+def test_a_runners_read_failure_with_no_list_seen_is_an_error(tmp_path):
+    now = local(2026, 12, 18, 23, 0)
+    gh = late_gh(now, queued=1)
+    real = gh.__call__
+    st = run_tick(tmp_path, lab(), lambda p: (_ for _ in ()).throw(RuntimeError("down"))
+                  if p.split("?")[0].endswith("/actions/runners") else real(p), ec2_ci(), now, [])
+    assert "down" in st["error"]
+
+
 def test_read_queue_skips_forks_and_other_labels():
     now = local(2026, 12, 17, 23)
     gh = FakeGH(now, queued=2, fork_queued=1, other_label=3)
@@ -206,6 +280,142 @@ def test_medians_per_class_with_spot_falling_back_to_all():
 
 def late_gh(now, queued=6, extra_runners=()):
     return FakeGH(now, queued=queued, runners=[BUILD_BOX, *extra_runners], history={"build-box": [120] * 10})
+
+
+BUSY_BUILD_BOX = ("build-box", "online", True, ["self-hosted", "build-box", "pr"])
+
+
+def test_a_non_pr_job_runs_at_least_as_long_again():
+    now = local(2026, 12, 18, 23, 0)
+    job = au.Job(1, now, now - dt.timedelta(hours=2), "build-box")
+    assert au.other_free(job, now, 12, 20, None) == now + dt.timedelta(hours=2)        # not now + 12 min
+    short = au.Job(2, now, now - dt.timedelta(minutes=5), "build-box")
+    assert au.other_free(short, now, 12, 20, 300) == now + dt.timedelta(minutes=15)    # by name: typical 20
+    longer = au.Job(3, now, now - dt.timedelta(minutes=30), "build-box")
+    assert au.other_free(longer, now, 12, 20, 300) == now + dt.timedelta(minutes=270)  # past 24 min: whole suite
+
+
+def test_other_minutes_typical_and_whole_suite_from_push_history():
+    med = {"build-box": 12.0, "workstation": 100.0}
+    om = au.other_minutes({"build-box": [18, 7, 88, 44, 85, 4, 26]}, med, None)
+    assert om["build-box"] == (26, 64.5) and om["workstation"] == (100.0, None)
+    assert au.other_minutes({"build-box": [18]}, med, 300)["build-box"] == (18, 300)
+
+
+def test_read_other_work_skips_pr_runs_and_takes_the_newest_waiting_push():
+    now = local(2026, 12, 18, 23, 0)
+    gh = FakeGH(now, queued=2, running=[("spot-i-x", now)], main_running=[("build-box", now - dt.timedelta(hours=2))],
+                main_queued=2)
+    busy, ahead = au.read_other_work(gh, REPO, "main")
+    assert list(busy) == ["build-box"] and busy["build-box"].started == now - dt.timedelta(hours=2)
+    assert ahead == [(now, ["self-hosted", "build-box"])]
+
+
+def test_a_waiting_main_push_is_not_put_ahead_of_the_pr_jobs():
+    """GitHub can hand the build box PR jobs for hours while a main push waits, so the PR model doesn't assume
+    main goes first; main_due looks after it."""
+    c = cfg()
+    now = local(2026, 12, 18, 23, 0)
+    gh = FakeGH(now, queued=1, runners=[BUILD_BOX], main_queued=1)
+    q, r = au.read_queue(gh, REPO, "pr")
+    busy, ahead = au.read_other_work(gh, REPO, "main")
+    med = au.medians({"build-box": [12]}, 45, c["classes"])
+    p = au.build(au.Picture(now, q, r, au.read_runners(gh, REPO, c["classes"]), med, [], ahead=ahead,
+                            other_min={"build-box": (40.0, 300.0)}), c)
+    assert [(s.name, s.free) for s in p.slots] == [("build-box", now)]
+
+
+def test_a_build_box_long_on_a_main_full_run_makes_the_queue_late(tmp_path):
+    """The build box on main's whole-suite run from 21:18, 3 PRs waiting. Taken as free one PR median (12 min) from
+    now, the finish slid 10 min a tick and never reached 08:00."""
+    c = cfg()
+    hist = {"build-box": [12] * 10}
+    main = {"build-box": [300] * 5}
+    now = local(2026, 12, 19, 3, 0)
+    gh = FakeGH(now, queued=3, runners=[BUSY_BUILD_BOX], history=hist, main_history=main,
+                main_running=[("build-box", local(2026, 12, 18, 21, 18))])
+    launched = []
+    st = run_tick(tmp_path, c, gh, ec2_ci(), now, launched)
+    # as long again: free 08:42, then 3 x 12 min: late, so spot takes the PRs
+    assert launched and "non-pr=build-box@21:18" in st["line"]
+    assert st["slots"][0]["free"] == (now + dt.timedelta(hours=5, minutes=42)).isoformat()
+    early = local(2026, 12, 18, 23, 0)
+    gh = FakeGH(early, queued=3, runners=[BUSY_BUILD_BOX], history=hist, main_history=main,
+                main_running=[("build-box", local(2026, 12, 18, 21, 18))])
+    launched = []
+    st = run_tick(tmp_path / "early", c, gh, ec2_ci(), early, launched)
+    assert launched == [] and st["reason"] == "on time"     # 21:18 + 300 min = 02:18, then 3 x 12: before 08:00
+
+
+def test_a_waiting_main_push_counts_ahead_in_the_tick(tmp_path):
+    c = cfg()
+    now = local(2026, 12, 19, 5, 0)
+    gh = FakeGH(now, queued=6, runners=[BUILD_BOX], history={"build-box": [30] * 10},
+                main_history={"build-box": [90] * 5}, main_queued=1)
+    st = run_tick(tmp_path, c, gh, ec2_ci(), now, [])
+    assert "main-ahead=1" in st["line"] and st["main_ahead"] == 1
+    assert st["slots"][0]["free"] == now.isoformat()                 # logged, not put first
+
+
+MAIN_DUE = {"runner_labels": "pr,spot,build-box", "main_wait_min": 60, "main_runner_max_usd": 1.5}
+
+
+def starved(now, waited_min, extra_runners=()):
+    """The build box on a PR job that ends in 40 min, a main push job waiting `waited_min`, nothing else queued."""
+    return FakeGH(now, queued=0, runners=[BUSY_BUILD_BOX, *extra_runners], history={"build-box": [60] * 10},
+                  running=[("build-box", now - dt.timedelta(minutes=20))], main_queued=1,
+                  main_queued_at=now - dt.timedelta(minutes=waited_min))
+
+
+def test_a_main_push_waiting_an_hour_gets_one_spot_runner_at_its_own_cap(tmp_path):
+    now = local(2026, 12, 19, 1, 0)
+    launched = []
+    st = run_tick(tmp_path, cfg(**MAIN_DUE), starved(now, 70), ec2_ci(), now, launched)
+    assert launched == [1] and st["main_box"] and "main push waited 70 min" in st["reason"]
+    usd, hours = st["_caps"][0]
+    assert usd == 1.5 and 0.61 * 1.02 * hours <= usd
+    assert [r["max_usd"] for r in au.ledger.read(tmp_path / "ledger.jsonl")] == [1.5]     # held at $1.50, not $4
+
+
+def test_a_main_push_not_due_yet_or_off_or_unservable_launches_nothing(tmp_path):
+    now = local(2026, 12, 19, 1, 0)
+    cases = {"waited 30 min": (cfg(**MAIN_DUE), starved(now, 30)),
+             "rule off": (cfg(**{**MAIN_DUE, "main_wait_min": None}), starved(now, 70)),
+             "spot lacks the label": (cfg(**{**MAIN_DUE, "runner_labels": "pr,spot"}), starved(now, 70)),
+             "build box idle": (cfg(**MAIN_DUE), FakeGH(now, runners=[BUILD_BOX], main_queued=1,
+                                                       main_queued_at=now - dt.timedelta(minutes=70)))}
+    for k, (c, gh) in cases.items():
+        launched = []
+        st = run_tick(tmp_path / k.replace(" ", "-"), c, gh, ec2_ci(), now, launched)
+        assert launched == [] and not st["main_box"], k
+
+
+def test_a_main_push_waits_for_a_spot_runner_already_up(tmp_path):
+    now = local(2026, 12, 19, 1, 0)
+    inst = ci_inst("i-up", (now - dt.timedelta(minutes=2)).astimezone(dt.timezone.utc))
+    launched = []
+    st = run_tick(tmp_path, cfg(**MAIN_DUE), starved(now, 70), ec2_ci([inst]), now, launched)
+    assert launched == [] and not st["main_box"]
+
+
+def test_a_main_push_needs_room_and_money(tmp_path):
+    now = local(2026, 12, 19, 1, 0)
+    boxes = [ci_inst(f"i-{k}", (now - dt.timedelta(minutes=30)).astimezone(dt.timezone.utc)) for k in "ab"]
+    on_prs = [(f"spot-i-{k}", "online", True, ["self-hosted", "pr", "spot", "build-box"]) for k in "ab"]
+    launched = []
+    st = run_tick(tmp_path / "full", cfg(**MAIN_DUE, max_alive=2), starved(now, 70, on_prs), ec2_ci(boxes), now,
+                  launched)
+    assert launched == [] and not st["main_box"] and st["spot_alive"] == ["i-a", "i-b"]   # 2 alive of 2
+    launched = []
+    st = run_tick(tmp_path / "room", cfg(**MAIN_DUE, max_alive=3), starved(now, 70, on_prs), ec2_ci(boxes), now,
+                  launched)
+    assert launched == [1] and st["main_box"]                         # the same with room: it goes
+    led = tmp_path / "broke" / "ledger.jsonl"
+    led.parent.mkdir()
+    _ledger_launch(led, local(2026, 12, 18, 23, 0), 0.61, 1.98, iid="i-old", end_usd=11.9, max_usd=4.0)
+    launched = []
+    st = run_tick(tmp_path / "broke", cfg(**MAIN_DUE), starved(now, 70), ec2_ci(), now, launched)
+    assert launched == [] and "but $0.10 left" in st["reason"]
 
 
 def test_launches_the_fewest_runners_that_make_0800(tmp_path):
@@ -575,3 +785,38 @@ def test_runners_are_found_by_the_configured_tag(tmp_path):
     assert [i["InstanceId"] for i in au.live_runner_instances(ec2, [], au.parse_tag("team=ci-overflow"))] == ["i-mine"]
     with pytest.raises(ValueError):
         au.parse_tag("no-equals")
+
+# ---------------------------------------------------------------- an ephemeral runner halts, the ledger ends it a tick later
+
+
+def test_a_runner_that_halts_after_its_job_and_reconciles_a_tick_later_does_not_skip(tmp_path):
+    """A spot runner runs one job and halts; the ledger records its end a tick later. The tick in between no longer
+    sees it alive, and must not forget it took a job, or its end reads as job-less and the next late tick skips."""
+    now = local(2026, 12, 18, 6, 25)
+    utc = now.astimezone(dt.timezone.utc)
+    lp = tmp_path / "ledger.jsonl"
+    ledger.record(lp, event="launch", kind="ci-runner", instance="i-busy", type="c7a.8xlarge", region="us-west-2",
+                  max_hours=3.25, spot_usd_per_hour=0.61, max_usd=4.0)
+    busy = ("spot-i-busy", "online", True, ["self-hosted", "pr", "spot"])
+    st = run_tick(tmp_path, lab(), late_gh(now, extra_runners=[busy]), ec2_ci([ci_inst("i-busy", utc)]), now)
+    assert st["took_job"] == ["i-busy"]
+    # 10 min on: it has halted after its job (gone from EC2 and the runner list), the ledger has no end yet
+    t2 = now + dt.timedelta(minutes=10)
+    st = run_tick(tmp_path, lab(), late_gh(t2), ec2_ci(), t2, [])
+    assert st["took_job"] == ["i-busy"] and st["ended_without_job"] == []
+
+    def reconcile():                                     # the real one writes the end row, then returns it
+        row = ledger.record(lp, event="end", kind="ci-runner", instance="i-busy")
+        return [row or {"event": "end", "kind": "ci-runner", "instance": "i-busy"}]
+
+    t3 = t2 + dt.timedelta(minutes=10)
+    launched = []
+    st = run_tick(tmp_path, lab(), late_gh(t3), ec2_ci(), t3, launched, reconcile=reconcile)
+    assert st["ended_without_job"] == [] and "skip a tick" not in st["line"]
+    assert st["took_job"] == []                          # ended in the ledger: forgotten now
+
+
+def test_took_a_job_keeps_a_runner_until_the_ledger_ends_it():
+    rows = [{"event": "launch", "instance": "i-a"}, {"event": "launch", "instance": "i-b"},
+            {"event": "end", "instance": "i-b"}]
+    assert au.took_a_job([], [], [], {"i-a", "i-b", "i-x"}, rows) == {"i-a"}

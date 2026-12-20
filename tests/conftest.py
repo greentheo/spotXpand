@@ -170,6 +170,9 @@ class FakeRemote:
     def relay(self, host, path):
         self.events.append(("relay", host, path))
 
+    def put_secret_from(self, host, path, dest):
+        self.events.append(("secret", host, path, dest))
+
     def start(self, cmd):
         self.events.append(("start", cmd))
 
@@ -185,6 +188,12 @@ class FakeRemote:
 
     def stop(self):
         self.events.append("stop")
+
+    def sync_out(self, rel_dir, host, path, ready, sent):
+        n = f"checkpoint-{len(sent) + 1}"
+        sent.add(n)
+        self.events.append(("sync", rel_dir, host, path, n))
+        return [n]
 
 
 @pytest.fixture

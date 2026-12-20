@@ -15,6 +15,15 @@ EXIT = "spotxpand.exit"
 PID = "spotxpand.pid"
 
 
+def check_secret_dest(remote_path: str) -> str:
+    """A secret's place on the box: relative to home, no .., and never in ~/work (which is pulled back)."""
+    rp = remote_path.strip().removeprefix("~/")
+    parts = rp.split("/")
+    if not rp or rp.startswith("/") or ".." in parts or "" in parts or parts[0] == WORK:
+        raise ValueError(f"secret destination {remote_path!r}: give a path under the box user's home, not in ~/{WORK}")
+    return rp
+
+
 def shell_path(p: str) -> str:
     """Quote a remote path but keep a leading ~/ so the remote shell expands it."""
     if p == "~":
@@ -100,6 +109,49 @@ class Remote:
             rc = src.wait()
         if rc != 0 or dst.returncode != 0:
             raise RuntimeError(f"relay of {host}:{path} failed (source {rc}, dest {dst.returncode})")
+
+    def put_secret_from(self, host: str, path: str, remote_path: str) -> None:
+        """Copy HOST:PATH to ~/REMOTE_PATH on the box, mode 600, through a kernel pipe between two ssh processes:
+        the bytes never enter this process, an argv, the environment or a log, and stay out of ~/work (nothing pulls
+        them back). Errors name the paths only."""
+        rp = check_secret_dest(remote_path)
+        parent = rp.rpartition("/")[0]
+        src = subprocess.Popen(["ssh", "-o", "BatchMode=yes", host, f"cat -- {shell_path(path)}"],
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        try:
+            dst = subprocess.run(["ssh", *self.ssh_opts(), self.target,
+                                  "umask 077 && " + (f"mkdir -p {shlex.quote(parent)} && " if parent else "")
+                                  + f"cat > {shlex.quote(rp)} && test -s {shlex.quote(rp)}"],
+                                 stdin=src.stdout, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
+        finally:
+            src.stdout.close()
+            rc = src.wait()
+        if rc != 0 or dst.returncode != 0:
+            raise RuntimeError(f"secret {host}:{path} -> ~/{rp} failed (source {rc}, dest {dst.returncode})")
+
+    def sync_out(self, rel_dir: str, host: str, path: str, ready: str, sent: set) -> list[str]:
+        """Stream each finished subdirectory of ~/work/REL_DIR (one holding READY) that isn't in `sent` to
+        HOST:PATH/<name>, box to host over two ssh pipes, nothing staged here. Returns the names sent this time."""
+        d = f"{WORK}/{rel_dir}"
+        r = self.ssh(f"cd {shlex.quote(d)} 2>/dev/null && for x in */; do [ -e \"$x\"{shlex.quote(ready)} ] && "
+                     f"echo \"${{x%/}}\"; done; true", timeout=60)
+        names = [n for n in r.stdout.decode(errors="replace").split() if n and n not in sent]
+        done = []
+        for n in sorted(names):
+            src = subprocess.Popen(["ssh", *self.ssh_opts(), self.target,
+                                    f"tar -C {shlex.quote(d)} -cf - {shlex.quote(n)}"], stdout=subprocess.PIPE)
+            try:
+                dst = subprocess.run(["ssh", "-o", "BatchMode=yes", host,
+                                      f"mkdir -p {shell_path(path)} && tar -C {shell_path(path)} -xf -"],
+                                     stdin=src.stdout, timeout=3600)
+            finally:
+                src.stdout.close()
+                rc = src.wait()
+            if rc != 0 or dst.returncode != 0:
+                raise RuntimeError(f"sync of {n} to {host}:{path} failed (source {rc}, dest {dst.returncode})")
+            sent.add(n)
+            done.append(n)
+        return done
 
     def pull(self, remote_rel: str, local_dir: Path) -> bool:
         local_dir.mkdir(parents=True, exist_ok=True)

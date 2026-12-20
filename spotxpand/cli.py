@@ -18,7 +18,7 @@ from pathlib import Path
 
 from . import __version__, aws, ci, ledger
 from .guards import GuardError
-from .run import RunArgs, run, say, utc_age_hours
+from .run import RunArgs, run, run_with_resume, say, utc_age_hours
 
 
 DEFAULT_TAG = ("project", "spotxpand")
@@ -51,6 +51,19 @@ def parser() -> argparse.ArgumentParser:
     r.add_argument("--up", action="extend", nargs="+", default=[], help="local paths to rsync into ~/work/")
     r.add_argument("--up-from", action="extend", nargs="+", default=[], metavar="HOST:PATH",
                    help="stream a tree from another ssh host into ~/work/ (tar through this machine, no local copy)")
+    r.add_argument("--sync", metavar="DIR", help="under ~/work: each finished checkpoint dir in it goes to --sync-to "
+                   "while the command runs")
+    r.add_argument("--sync-to", metavar="HOST:PATH", help="where --sync's checkpoints go (box to host, not staged here)")
+    r.add_argument("--sync-every", type=float, default=30.0, metavar="MIN", help="minutes between syncs (default 30)")
+    r.add_argument("--sync-ready", default="trainer_state.json", metavar="FILE",
+                   help="a checkpoint dir counts as finished once it holds this (default trainer_state.json)")
+    r.add_argument("--until", metavar="HH:MM", help="local time the box must be gone by: caps --max-hours")
+    r.add_argument("--relaunches", type=int, default=0, help="if spot takes the box, relaunch this many times with "
+                   "--resume-command and --sync-to's checkpoints relayed into ~/work, inside what's left of --max-usd")
+    r.add_argument("--resume-command", help="the command for a relaunch (it finds the checkpoints in ~/work)")
+    r.add_argument("--secret-from", action="extend", nargs="+", default=[], metavar="HOST:PATH=REMOTE_PATH",
+                   help="pipe a secret file (e.g. an HF token) from an ssh host to ~/REMOTE_PATH on the box, mode 600; "
+                        "never read, shown or logged here, never in ~/work")
     r.add_argument("--down", action="extend", nargs="+", default=[], help="paths under ~/work/ to pull back")
     r.add_argument("--out", type=Path, default=Path("spotxpand-out"), help="local dir for --down (per instance)")
     r.add_argument("--az", default=None, help="pin an availability zone (default: cheapest)")
@@ -265,13 +278,16 @@ def main(argv=None) -> int:
             return ci.bake(ec2, ba, version=version, keep_old=a.keep_old)
         if a.cmd == "run":
             ra = RunArgs(itype=a.itype, max_hours=a.max_hours, max_usd=a.max_usd,
-                         command=command_string(a.command), up=a.up, up_from=a.up_from, down=a.down, tag_key=key, tag_value=value,
+                         command=command_string(a.command), up=a.up, up_from=a.up_from, secret_from=a.secret_from, down=a.down, tag_key=key, tag_value=value,
                          families=tuple(f.strip() for f in a.families.split(",") if f.strip()), az=a.az,
                          ami_id=a.ami, ami_name=a.ami_name, disk_gb=a.disk_gb, ssh_user=a.ssh_user, out=a.out,
                          ledger_path=a.ledger, poll_s=a.poll, grace_min=a.grace_min, deny=tuple(a.deny),
-                         dry_run=a.dry_run)
+                         dry_run=a.dry_run, sync_dir=a.sync, sync_to=a.sync_to, sync_every_min=a.sync_every,
+                         sync_ready=a.sync_ready)
+            if a.relaunches and not (a.resume_command and a.sync_to):
+                raise GuardError("--relaunches needs --resume-command and --sync/--sync-to")
             ec2 = aws.ec2_client(a.profile, a.region, a.dry_run)
-            return run(ec2, ra)
+            return run_with_resume(ec2, ra, relaunches=a.relaunches, resume_command=a.resume_command, until=a.until)
         if a.cmd == "check":
             import json
             from .check import DryRunOnlyEc2, run_check

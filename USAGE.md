@@ -133,6 +133,10 @@ A typical log line:
 | `classes` | see below | Your runners, by name pattern. |
 | `history_runs`, `history_jobs` | `20`, `10` | How many finished PR runs to read, and jobs per class, for the medians. |
 | `default_job_min` | `45` | Job minutes before there is any history. |
+| `main_branch` | `"main"` | A runner busy with a job that isn't a PR job (a push run, say) is free no sooner than that job's start plus the typical push-job minutes on its class, and at least as long again as it has run. A waiting push job to this branch is logged as `main-ahead`; GitHub doesn't hand a free runner the oldest job, so it isn't assumed to go first. |
+| `main_wait_min` | `null` | A push job to `main_branch` waiting this long gets one spot runner, if `runner_labels` cover its labels, no runner of yours with them is free within 10 min, no spot runner is up, there's alive room and half an hour of money left. `null`: never. |
+| `main_runner_max_usd` | `1.5` | That runner's cap, and what it's held at; a PR runner's is `runner_max_usd`. |
+| `full_job_min` | `null` | A non-PR job running past twice its class's PR median is taken as a whole-suite run, this many minutes. `null`: the median of such jobs in the branch's push history. |
 | `image_version` | `null` | If set, runners refuse an image baked as any other version. |
 | `image_version_cmd`, `image_version_cwd` | `null` | Or a shell command (run in that directory) that prints the version to want. |
 
